@@ -84,37 +84,50 @@ class Observation(object):
             for duration_index in range(len(self.data[history_index])):
                 data = self.data[history_index][duration_index]
                 res = []
-                # BWE
-                # ss = get_data(data, BWE_DATA)
-                # 安全地访问数组元素，避免索引越界
-                ss = f"receiving_rate: {data[0]/1e6:.02f} mbps, " if len(data) > 0 else "receiving_rate: 0.00 mbps, "
-                ss += f"pkt_delay: {data[3]:.02f} ms, " if len(data) > 3 else "pkt_delay: 0.00 ms, "
-                ss += f"pkt_jitter: {data[8]:.02f} ms, " if len(data) > 8 else "pkt_jitter: 0.00 ms, "
-                ss += f"pkt_loss: {data[10]:.02f} %, " if len(data) > 10 else "pkt_loss: 0.00 %, "
-                res.append(ss)
-                # if ss:
-                #     res.append(f'BWE data: [{ss}]')
-                # ss = get_data(data, ["frame_encoding_delay", "frame_egress_delay", "frame_recv_delay", "frame_decoding_delay", "frame_decoded_delay"])
-                # if ss:
-                #     res.append(f'Dly.f (ms): [{ss}]')
-                # ss = get_data(data, ["frame_fps", "frame_fps_decoded"])
-                # if ss:
-                #     res.append(f'FPS: {ss}')
-                # ss = get_data(data, ["frame_size", "frame_height", "frame_encoded_height", "frame_key_count"])
-                # if ss:
-                #     res.append(f'size (bytes): [{ss}]')
-                # ss = get_data(data, ["bitrate", "frame_bitrate", "pkt_egress_rate", "pkt_ack_rate", "pacing_rate"])
-                # if ss:
-                #     res.append(f'rates (mbps): [{ss}]')
-                # ss = get_data(data, "bandwidth")
-                # if ss and ss != '?':
-                #     res.append(f'BW (mbps): {ss}')
-                # ss = get_data(data, "frame_qp")
-                # if ss and ss != '?':
-                #     res.append(f'QP: {ss}')
-                # ss = get_data(data, ["pkt_trans_delay", "pkt_delay_interval", "pkt_loss_rate"])
-                # if ss:
-                #     res.append(f'Dly.p (ms): [{ss}]')
+                # 使用get_data方法正确显示观测值，而不是硬编码索引
+                # 尝试显示常见的观测值
+                display_keys = []
+                # 检查哪些观测键存在
+                if 'receiving_rate' in self.obs_keys_map:
+                    display_keys.append('receiving_rate')
+                elif 'pkt_ack_rate' in self.obs_keys_map:
+                    display_keys.append('pkt_ack_rate')
+                elif 'frame_bitrate' in self.obs_keys_map:
+                    display_keys.append('frame_bitrate')
+                elif 'bitrate' in self.obs_keys_map:
+                    display_keys.append('bitrate')
+                
+                if 'pkt_trans_delay' in self.obs_keys_map:
+                    display_keys.append('pkt_trans_delay')
+                elif 'pkt_delay_interval' in self.obs_keys_map:
+                    display_keys.append('pkt_delay_interval')
+                elif 'queuing_delay' in self.obs_keys_map:
+                    display_keys.append('queuing_delay')
+                
+                if 'pkt_received_jitter' in self.obs_keys_map:
+                    display_keys.append('pkt_received_jitter')
+                
+                if 'pkt_loss_rate' in self.obs_keys_map:
+                    display_keys.append('pkt_loss_rate')
+                
+                # 使用get_data方法显示这些键
+                for key in display_keys[:4]:  # 最多显示4个
+                    try:
+                        val_str = get_data(data, key)
+                        if val_str != '?':
+                            res.append(f"{key}: {val_str}")
+                    except:
+                        pass
+                
+                # 如果没有找到任何键，显示所有可用的观测值
+                if not res:
+                    for key in self.obs_keys[:4]:  # 最多显示前4个
+                        try:
+                            val_str = get_data(data, key)
+                            if val_str != '?':
+                                res.append(f"{key}: {val_str}")
+                        except:
+                            pass
                 
                 obs_str_list.append(', '.join(res))
         return f'[{", ".join(obs_str_list)}]'

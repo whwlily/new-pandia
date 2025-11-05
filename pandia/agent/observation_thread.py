@@ -32,11 +32,26 @@ class ObservationThread(threading.Thread):
 
     def stop(self):
         self.stop_event.set()
-        self.sock.close()
+        try:
+            self.sock.close()
+        except:
+            pass
+        # 等待线程结束（最多等待2秒）
+        if self.is_alive():
+            self.join(timeout=2.0)
+            if self.is_alive():
+                print('Warning: ObservationThread did not stop within timeout', flush=True)
 
     def run(self) -> None:
         while not self.stop_event.is_set():
-            data, addr = self.sock.recvfrom(1024)
+            try:
+                self.sock.settimeout(1.0)  # 设置超时，避免无限阻塞
+                data, addr = self.sock.recvfrom(1024)
+            except socket.timeout:
+                continue  # 超时后继续检查stop_event
+            except OSError:
+                # Socket已关闭
+                break
             # print(f'Got {len(data)} bytes from {addr}')
             if not data:
                 continue
@@ -156,7 +171,14 @@ class ObservationThread(threading.Thread):
                 frame.is_key_frame = is_key != 0
                 [mb.on_frame_encoded(frame, ts) for mb in context.monitor_blocks.values()]
             else:
-                print(f'ERROR: frame {frame_id} is not found, the last one is {context.last_captured_frame_id}')
+                # 检查是否是reset后的旧消息：
+                # 如果frame_id很大（>1000）且last_captured_frame_id很小（<10），很可能是旧消息
+                if context.last_captured_frame_id < 10 and frame_id > 1000:
+                    # 这很可能是reset后的旧消息，静默忽略
+                    pass
+                else:
+                    # 可能是消息顺序问题或真正的错误，打印警告但不中断
+                    print(f'WARNING: frame {frame_id} is not found, the last one is {context.last_captured_frame_id}')
         elif msg_type == 7:  # RTCP RTT 
             ts, rtt = unpack('QQ', data)
             ts /= 1000
@@ -229,7 +251,14 @@ class ObservationThread(threading.Thread):
             if rtp_id > 0:
                 # print(f'Packet sent: {rtp_id}')
                 if rtp_id not in context.packets:
-                    print(f'ERROR: packet {rtp_id} is not found, the last one is {context.last_egress_packet_id}')
+                    # 检查是否是reset后的旧消息：
+                    # 如果rtp_id很大（>10000）且last_egress_packet_id很小（<100），很可能是旧消息
+                    if context.last_egress_packet_id < 100 and rtp_id > 10000:
+                        # 这很可能是reset后的旧消息，静默忽略
+                        pass
+                    else:
+                        # 可能是消息顺序问题或真正的错误，打印警告但不中断
+                        print(f'WARNING: packet {rtp_id} is not found, the last one is {context.last_egress_packet_id}')
                 else:
                     packet: PacketContext = context.packets[rtp_id]
                     packet.payload_type = payload_type

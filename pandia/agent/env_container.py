@@ -7,19 +7,27 @@ import docker
 import threading
 import gymnasium
 import numpy as np
+import json
 from pandia import RESULTS_PATH
 from pandia.agent.action import Action
-from pandia.agent.env_client import ActionHistory
 from pandia.agent.env_config import ENV_CONFIG
 from pandia.agent.observation import Observation
 from pandia.agent.reward import reward
-from pandia.constants import WEBRTC_SENDER_SB3_PORT
+from pandia.constants import WEBRTC_SENDER_SB3_PORT, K, M
+from pandia.agent.observation_thread import ObservationThread #change 11.3
 from pandia.log_analyzer_sender import PACKET_TYPES, FrameContext, PacketContext, StreamingContext, analyze_stream
 from ray import tune
 from typing import Any, Optional
 from docker.models.containers import Container
 from pandia.log_analyzer_sender import kTimeWrapPeriod
 
+
+class ActionHistory:
+    def __init__(self) -> None:
+        pass
+
+    def append(self, action: Action) -> None:
+        pass
 
 NETWORK = None
 STUN: Container
@@ -41,25 +49,50 @@ def setup_containers():
     try:
         STUN = client.containers.get('sb3_stun') # type: ignore
     except Exception: # type: ignore
-        os.system(f'docker run -d --rm --network sb3_net -p 5349:5349 -p 5349:5349/udp '
+        os.system(f'docker run -d --network sb3_net -p 5349:5349 -p 5349:5349/udp '
                   f'-p 3478:3478 -p 3478:3478/udp '
+                  f'--restart unless-stopped '
                   f'--name sb3_stun ich777/stun-turn-server')
         STUN = client.containers.get('sb3_stun') # type: ignore
 
 
 class WebRTContainerEnv(gymnasium.Env):
-    def __init__(self, client_id=None, rank=None, duration=ENV_CONFIG['duration'], # Exp settings
-                 width=ENV_CONFIG['width'], fps=ENV_CONFIG['fps'], # Source settings
-                 bw=ENV_CONFIG['bandwidth_range'],  # Network settings
-                 delay=ENV_CONFIG['delay_range'], loss=ENV_CONFIG['loss_range'], # Network settings
-                 action_keys=ENV_CONFIG['action_keys'], # Action settings
-                 obs_keys=ENV_CONFIG['observation_keys'], # Observation settings
-                 monitor_durations=ENV_CONFIG['observation_durations'], # Observation settings
+    def __init__(self, client_id=None, rank=None, duration=None, # Exp settings
+                 width=None, fps=None, # Source settings
+                 bw=None,  # Network settings
+                 delay=None, loss=None, # Network settings
+                 action_keys=None, # Action settings
+                 obs_keys=None, # Observation settings
+                 monitor_durations=None, # Observation settings
                  print_step=True, print_period=2,# Logging settings
-                 step_duration=ENV_CONFIG['step_duration'], # RL settings
-                 termination_timeout=ENV_CONFIG['termination_timeout'] # Exp settings
+                 step_duration=None, # RL settings
+                 termination_timeout=None # Exp settings
                  ) -> None:
         super().__init__()
+        # Default mappings to ENV_CONFIG
+        if duration is None:
+            duration = ENV_CONFIG['gym_setting']['duration']
+        if width is None:
+            width = ENV_CONFIG['video_source']['resolution']
+        if fps is None:
+            fps = ENV_CONFIG['video_source']['fps']
+        if bw is None:
+            bw = ENV_CONFIG['network_setting']['bandwidth']
+        if delay is None:
+            delay = ENV_CONFIG['network_setting']['delay']
+        if loss is None:
+            loss = ENV_CONFIG['network_setting']['loss']
+        if action_keys is None:
+            action_keys = ENV_CONFIG['action_keys']
+        if obs_keys is None:
+            obs_keys = ENV_CONFIG['observation_keys']
+        if monitor_durations is None:
+            monitor_durations = ENV_CONFIG['gym_setting']['observation_durations']
+        if step_duration is None:
+            step_duration = ENV_CONFIG['gym_setting']['step_duration']
+        if termination_timeout is None:
+            termination_timeout = 30
+
         self.duration = duration
         self.termination_timeout = termination_timeout
         # Source settings
@@ -70,6 +103,7 @@ class WebRTContainerEnv(gymnasium.Env):
         self.delay0 = delay  # in ms
         self.loss0 = loss  # in %
         self.net_params = {}
+        self.net_sample = {}  # 用于存储当前网络配置（给start_webrtc使用）
         # Logging settings
         self.print_step = print_step
         self.print_period = print_period
@@ -101,8 +135,19 @@ class WebRTContainerEnv(gymnasium.Env):
         self.docker_client = docker.from_env()
         self.cid = str(uuid.uuid4())[:8]
         self.control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.start_containers()
+        
+        # 确保socket目录存在（在启动容器之前）
+        socket_dir = os.path.dirname(self.obs_socket_path())
+        os.makedirs(socket_dir, exist_ok=True)
+        ctrl_socket_dir = os.path.dirname(self.ctrl_socket_path())
+        os.makedirs(ctrl_socket_dir, exist_ok=True)
+        
+        # 先创建observer socket（sender容器启动时需要连接）
         self.obs_socket = self.create_observer()
+        
+        # 然后启动容器
+        self.start_containers()
+        
         self.obs_thread = ObservationThread(self.obs_socket)
         self.obs_thread.start()
 
@@ -115,6 +160,13 @@ class WebRTContainerEnv(gymnasium.Env):
     def ctrl_socket_path(self):
         return f'/tmp/pandia/sockets/{self.cid}_ctrl'
 
+    # Paths as seen inside containers (since /tmp/pandia on host is mounted to /tmp in container)
+    def cont_obs_socket_path(self):
+        return f'/tmp/sockets/{self.cid}'
+
+    def cont_ctrl_socket_path(self):
+        return f'/tmp/sockets/{self.cid}_ctrl'
+
     def create_observer(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         addr = self.obs_socket_path()
@@ -124,39 +176,135 @@ class WebRTContainerEnv(gymnasium.Env):
 
     def start_containers(self):
         cid = self.cid
-        cmd = f'docker run -d --rm --network sb3_net --name sb3_receiver_{cid} --hostname sb3_receiver_{cid} '\
+        cmd = f'docker run -d --network sb3_net --name sb3_receiver_{cid} --hostname sb3_receiver_{cid} '\
               f'--runtime=nvidia --gpus all '\
               f'--cap-add=NET_ADMIN -e NVIDIA_DRIVER_CAPABILITIES=all '\
               f'-v /tmp/pandia:/tmp '\
-              f'--env STUN_NAME=sb3_stun johnson163/pandia_receiver'
+              f'-v /data2/wuhw/Workspace/Pandia/docker_mnt/media:/app/media:ro '\
+              f'-v /data2/wuhw/Workspace/Pandia/docker_mnt/traffic_shell:/app/traffic_shell:ro '\
+              f'-v /data2/wuhw/Workspace/Pandia/containers/receiver:/app/receiver_scripts:ro '\
+              f'--env STUN_NAME=sb3_stun '\
+              f'--env PYTHONPATH=/app/receiver_scripts:/app '\
+              f'johnson163/pandia_receiver python3 -u /app/receiver_scripts/controller.py'
         os.system(cmd)
         print(cmd)
         self.receiver_container = self.docker_client.containers.get(f'sb3_receiver_{cid}') # type: ignore
-        self.receiver_container_ip = self.receiver_container.attrs['NetworkSettings']['Networks']['sb3_net']['IPAddress']
-        cmd = f'docker run -d --rm --network sb3_net --name sb3_sender_{cid} --hostname sb3_sender_{cid} '\
-              f'--cap-add=NET_ADMIN --env NVIDIA_DRIVER_CAPABILITIES=all '\
+        # wait for receiver to be running and get IP
+        self.receiver_container_ip = ''
+        for i in range(30):
+            try:
+                self.receiver_container.reload()
+                if self.receiver_container.status == 'exited':
+                    exit_code = self.receiver_container.attrs['State']['ExitCode']
+                    logs = self.receiver_container.logs(tail=50).decode('utf-8', errors='ignore')
+                    raise Exception(
+                        f'Receiver容器已退出（退出码: {exit_code}）\n'
+                        f'容器日志:\n{"="*60}\n{logs}\n{"="*60}'
+                    )
+                nets = self.receiver_container.attrs.get('NetworkSettings', {}).get('Networks', {})
+                if self.receiver_container.status == 'running' and 'sb3_net' in nets:
+                    ip = nets['sb3_net'].get('IPAddress')
+                    if ip:
+                        self.receiver_container_ip = ip
+                        print(f'✅ Receiver IP: {ip}', flush=True)
+                        break
+            except Exception as e:
+                if '已退出' in str(e):
+                    raise
+                if i == 29:
+                    raise Exception(f'无法获取receiver IP，容器状态: {self.receiver_container.status}')
+            time.sleep(0.2)
+        
+        if not self.receiver_container_ip:
+            raise Exception('无法获取receiver IP地址，容器可能未正确启动')
+        
+        # 等待receiver的WebRTC进程ready（确保receiver完全启动）
+        print(f'Waiting for receiver WebRTC process to be ready...', flush=True)
+        receiver_ready = False
+        for i in range(20):  # 最多等待10秒（20次 * 0.5秒）
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.5)
+                result = s.connect_ex((self.receiver_container_ip, 9999))
+                s.close()
+                if result == 0:
+                    receiver_ready = True
+                    print(f'✅ Receiver WebRTC process is ready!', flush=True)
+                    break
+            except Exception as e:
+                pass
+            time.sleep(0.5)
+        
+        if not receiver_ready:
+            print(f'⚠️  Warning: Receiver WebRTC process may not be ready, but continuing...', flush=True)
+        
+        cmd = f'docker run -d --network sb3_net --name sb3_sender_{cid} --hostname sb3_sender_{cid} '\
               f'--runtime=nvidia --gpus all '\
+              f'--cap-add=NET_ADMIN --env NVIDIA_DRIVER_CAPABILITIES=all '\
               f'-v /tmp/pandia:/tmp '\
+              f'-v /data2/wuhw/Workspace/Pandia/docker_mnt/media:/app/media:ro '\
+              f'-v /data2/wuhw/Workspace/Pandia/docker_mnt/traffic_shell:/app/traffic_shell:ro '\
+              f'-v /data2/wuhw/Workspace/Pandia/containers/sender:/app/sender_scripts:ro '\
               f'--env RECEIVER_IP={self.receiver_container_ip} '\
+              f'--env OBS_SOCKET_PATH={self.cont_obs_socket_path()} '\
+              f'--env CTRL_SOCKET_PATH={self.cont_ctrl_socket_path()} '\
               f'--env PRINT_STEP=True -e SENDER_LOG=/tmp/sender.log --env BANDWIDTH=1000-3000 '\
-              f'johnson163/pandia_sender python -um sb3_client'
+              f'--env PYTHONPATH=/app/sender_scripts:/app '\
+              f'johnson163/pandia_sender python -um sb3_client_emulator'
         os.system(cmd)
         print(cmd)
         self.sender_container = self.docker_client.containers.get(f'sb3_sender_{cid}') # type: ignore
-        time.sleep(1)
+        
+        # 检查sender容器是否成功启动
+        time.sleep(2)
+        self.sender_container.reload()
+        if self.sender_container.status == 'exited':
+            exit_code = self.sender_container.attrs['State']['ExitCode']
+            logs = self.sender_container.logs(tail=50).decode('utf-8', errors='ignore')
+            raise Exception(
+                f'Sender容器已退出（退出码: {exit_code}）\n'
+                f'容器日志:\n{"="*60}\n{logs}\n{"="*60}'
+            )
+        
+        print(f'✅ Sender容器已启动并运行中', flush=True)
         self.control_socket.connect(self.ctrl_socket_path())
 
     def stop_containers(self):
         print('Stopping containers...', flush=True)
         if self.sender_container:
-            os.system(f'docker stop {self.sender_container.id} > /dev/null &')
+            try:
+                self.sender_container.stop(timeout=5)
+            except Exception as e:
+                print(f'Error stopping sender container: {e}', flush=True)
         if self.receiver_container:
-            os.system(f'docker stop {self.receiver_container.id} > /dev/null &')
+            try:
+                self.receiver_container.stop(timeout=5)
+            except Exception as e:
+                print(f'Error stopping receiver container: {e}', flush=True)
+        # 等待容器完全停止
+        time.sleep(0.5)
 
-    def start_webrtc(self):
-        print('Starting WebRTC...', flush=True)
+    def start_webrtc(self, bw=None, delay=None, loss=None, jitter=0):
+        """启动WebRTC连接（发送命令码2，带网络配置）"""
+        if bw is None:
+            if isinstance(self.bw0, list):
+                bw = f"{int(self.bw0[0])}-{int(self.bw0[1])}"
+            else:
+                bw = int(self.bw0)
+        if delay is None:
+            delay = self.delay0 * 1000 if isinstance(self.delay0, (int, float)) else 30  # 转换为毫秒
+        if loss is None:
+            loss = self.loss0 if isinstance(self.loss0, (int, float)) else 0
+        
+        self.net_sample['bw'] = bw
+        self.net_sample['delay'] = delay
+        self.net_sample['loss'] = loss
+        self.net_sample['jitter'] = jitter
+        
+        print(f'Starting WebRTC, {self.net_sample}', flush=True)
         buf = bytearray(1)
-        buf[0] = 0  
+        buf[0] = 2  # 命令码2 = 启动WebRTC（带网络配置）
+        buf += json.dumps(self.net_sample).encode()
         self.control_socket.send(buf)
 
     def reset(self, seed=None, options=None):
@@ -176,7 +324,14 @@ class WebRTContainerEnv(gymnasium.Env):
             os.remove(self.obs_socket_path())
         if os.path.exists(self.ctrl_socket_path()):
             os.remove(self.ctrl_socket_path())
-        self.obs_thread.stop()
+        if self.obs_thread:
+            self.obs_thread.stop()
+        # 关闭控制socket
+        if self.control_socket:
+            try:
+                self.control_socket.close()
+            except:
+                pass
 
     def step(self, action: np.ndarray):
         self.context.reset_step_context()
@@ -202,9 +357,9 @@ class WebRTContainerEnv(gymnasium.Env):
             print(f'WebRTC is running.', flush=True)
         time.sleep(self.step_duration)
 
-        self.observation.append(self.context.monitor_blocks, act)
+        self.observation.append(self.context.monitor_blocks)
         truncated = time.time() - self.start_ts > self.duration
-        r = reward(self.context)
+        r = reward(self.context, self.net_sample)
 
         if self.print_step:
             if time.time() - self.last_print_ts > self.print_period:
@@ -235,15 +390,17 @@ def cleanup_tmp_folder():
 
 def test():
     cleanup_tmp_folder()
-    num_envs = 8
-    single = False
+    num_envs = 1
+    # 如果只需要单个环境，使用single=True避免创建多个环境实例和容器
+    single = True  # 改为True，避免vector env创建多个环境实例
     if single:
-        envs = gymnasium.make("WebRTContainerEnv", bw=2000)
+        envs = gymnasium.make("WebRTContainerEnv", bw=2000, duration=30)
     else:
         envs = gymnasium.vector.make("WebRTContainerEnv", num_envs=num_envs, bw=2000, duration=30)
     action = Action(ENV_CONFIG['action_keys'])
     action.bitrate = 1024
     action.pacing_rate = 2048
+    action.prediction_bandwidth = 2048 * K  # 设置预测带宽，例如 2048 Kbps
     actions = [action.array()] * num_envs
     episodes = 10
     try:
@@ -260,7 +417,12 @@ def test():
                         break
     except KeyboardInterrupt:
         pass
-    envs.close()
+    finally:
+        print('Closing environments...', flush=True)
+        envs.close()
+        # 额外等待一下，确保所有线程和资源都已清理
+        time.sleep(0.5)
+        print('Test completed.', flush=True)
     # output_dir = os.path.join(RESULTS_PATH, 'env_container')
     # if not os.path.exists(output_dir):
     #     os.makedirs(output_dir)
@@ -269,14 +431,32 @@ def test():
 
 
 def test0():
+    """
+    测试函数：手动发送停止命令到sender
+    用法：需要先运行test()创建容器，然后可以手动调用此函数停止sender
+    注意：此函数硬编码了socket路径，仅用于测试/调试
+    """
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     addr = "/tmp/pandia/sockets/a971a2e2_ctrl"
-    sock.connect(addr)
-    buf = bytearray(1)
-    buf[0] = 0  
-    sock.send(buf)
+    try:
+        sock.connect(addr)
+        buf = bytearray(1)
+        buf[0] = 0  # 命令码0: 停止/重置
+        sock.send(buf)
+        print(f'✅ Successfully sent stop command to sender at {addr}')
+        sock.close()
+    except FileNotFoundError:
+        print(f'❌ Error: Socket file not found: {addr}')
+        print('   This socket path is hardcoded and may not exist.')
+        print('   Make sure to run test() first to create containers.')
+    except Exception as e:
+        print(f'❌ Error sending command: {e}')
+        try:
+            sock.close()
+        except:
+            pass
 
 if __name__ == '__main__':
-    # test()
-    # test0()
-    pass
+    test()
+    test0()
+
