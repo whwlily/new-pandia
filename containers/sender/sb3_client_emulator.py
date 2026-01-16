@@ -84,8 +84,9 @@ class ClientProtocol():
 
     def wait_receiver_ready(self, timeout=10, check_interval=0.5):
         """等待receiver的WebRTC端口（9999）就绪"""
-        print(f'Waiting for receiver WebRTC port to be ready...', flush=True)
+        print(f'Waiting for receiver WebRTC port to be ready (timeout: {timeout}s)...', flush=True)
         start_time = time.time()
+        check_count = 0
         while time.time() - start_time < timeout:
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -93,12 +94,19 @@ class ClientProtocol():
                 result = s.connect_ex((self.receiver_ip, 9999))
                 s.close()
                 if result == 0:
-                    print(f'Receiver WebRTC port is ready!', flush=True)
+                    elapsed = time.time() - start_time
+                    print(f'✅ Receiver WebRTC port is ready! (took {elapsed:.2f}s)', flush=True)
                     return True
+                check_count += 1
+                # 每5次检查打印一次进度（每2.5秒）
+                if check_count % 5 == 0:
+                    elapsed = time.time() - start_time
+                    print(f'Still waiting for receiver port 9999... ({elapsed:.1f}s/{timeout}s)', flush=True)
             except Exception as e:
                 pass
             time.sleep(check_interval)
-        print(f'Warning: Receiver WebRTC port not ready after {timeout}s', flush=True)
+        elapsed = time.time() - start_time
+        print(f'⚠️  Warning: Receiver WebRTC port not ready after {elapsed:.1f}s (timeout: {timeout}s)', flush=True)
         return False
 
     def reset_receiver(self, delay=None):
@@ -110,9 +118,10 @@ class ClientProtocol():
             r = requests.post(f'http://{self.receiver_ip}:{WEBRTC_RECEIVER_CONTROLLER_PORT}/reset', 
                              json={'latency': delay}, timeout=5)
             print(f'Reset received: {r.text}', flush=True)
-            # 等待receiver的WebRTC端口就绪
-            if not self.wait_receiver_ready(timeout=10):
-                print(f'Warning: Receiver may not be fully ready, but continuing...', flush=True)
+            # 等待receiver的WebRTC端口就绪（增加等待时间到20秒，给receiver更多启动时间）
+            if not self.wait_receiver_ready(timeout=20):
+                print(f'Warning: Receiver may not be fully ready after 20s, but continuing...', flush=True)
+                print(f'This may cause connection issues. Please check receiver logs.', flush=True)
         except Exception as e:
             print(f'Failed to reset receiver: {e}', flush=True)
 

@@ -72,8 +72,20 @@ def start_receiver(data={}, retry_count=0):
         time.sleep(0.5) 
 
     log(f'Reset receiver: {data}')
-    stun_name = os.getenv('STUN_NAME', 'stun')
-    stun_ip = socket.gethostbyname(stun_name)
+    # Support both STUN_PUBLIC_IP (for public STUN) and STUN_NAME (for backward compatibility)
+    stun_public_ip = os.getenv('STUN_PUBLIC_IP')
+    if stun_public_ip:
+        # Use public STUN server directly (can be domain name or IP)
+        stun_address = stun_public_ip
+        stun_port = 19302 if 'google.com' in stun_public_ip else 3478  # Google STUN uses 19302
+        log(f'Using public STUN server: {stun_address}:{stun_port}')
+    else:
+        # Fallback to old behavior (for backward compatibility)
+        stun_name = os.getenv('STUN_NAME', 'stun')
+        stun_address = socket.gethostbyname(stun_name)
+        stun_port = 3478
+        log(f'Using STUN server from DNS resolution: {stun_address}:{stun_port}')
+    
     obs_host = os.getenv('OBS_HOST', '')
     obs_port = os.getenv('OBS_PORT', '')
     os.system("tc qdisc del dev eth0 root 2> /dev/null")
@@ -101,13 +113,35 @@ def start_receiver(data={}, retry_count=0):
     stderr_file = open(stderr_log_path, 'w') if log_path else DEVNULL
     # 检查环境变量
     env = os.environ.copy()
-    env['WEBRTC_CONNECT'] = f'stun:{stun_ip}:3478'
+    env['WEBRTC_CONNECT'] = f'stun:{stun_address}:{stun_port}'
     log(f'Starting process with env: WEBRTC_CONNECT={env["WEBRTC_CONNECT"]}')
     log(f'Log files: main={log_path}, stderr={stderr_log_path}')
     
-    PROCESS = Popen([executable, '--receiving_only',
-                     '--port', '9999',
-                     '--logging_path', log_path], 
+    # Build command with potential WebRTC port range configuration
+    cmd = [executable, '--receiving_only', '--port', '9999', '--logging_path', log_path]
+
+    # Try to configure WebRTC UDP port range (workaround for systems without sudo)
+    # Check if environment variables are set for port range configuration
+    udp_min = os.environ.get('WEBRTC_UDP_PORT_MIN')
+    udp_max = os.environ.get('WEBRTC_UDP_PORT_MAX')
+
+    if udp_min and udp_max:
+        log(f'Attempting to configure WebRTC UDP port range: {udp_min}-{udp_max}')
+        # Try to set sysctl in container (may not work without --privileged)
+        try:
+            import subprocess
+            result = subprocess.run(['sysctl', '-w', f'net.ipv4.ip_local_port_range={udp_min} {udp_max}'],
+                                  capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                log(f'✅ Successfully set UDP port range to {udp_min}-{udp_max} in container')
+            else:
+                log(f'⚠️  Failed to set UDP port range: {result.stderr.strip()}')
+                log('   This is expected on systems without sudo. WebRTC may still work with system defaults.')
+        except Exception as e:
+            log(f'⚠️  Could not configure UDP port range: {e}')
+            log('   WebRTC will use system defaults (may be limited to 32768-60999)')
+
+    PROCESS = Popen(cmd,
                     env=env,
                     stdout=DEVNULL, stderr=stderr_file, shell=False)
     
@@ -122,7 +156,17 @@ def start_receiver(data={}, retry_count=0):
         log(f'Error: peerconnection_client_headless process exited immediately with code {exit_code}')
         # 读取stderr日志
         try:
-            stderr_file.close()
+            # 只在 stderr_file 是真正的文件对象时才关闭
+            if isinstance(stderr_file, int):
+                # 如果是整数（DEVNULL），跳过关闭操作
+                pass
+            else:
+                # 如果是文件对象，尝试关闭
+                try:
+                    stderr_file.close()
+                except AttributeError:
+                    # 如果没有close方法，也跳过
+                    pass
             if os.path.exists(stderr_log_path):
                 with open(stderr_log_path, 'r') as f:
                     stderr_content = f.read()
@@ -142,7 +186,17 @@ def start_receiver(data={}, retry_count=0):
             log(f'Error: peerconnection_client_headless process exited during startup (exit code: {exit_code})')
             # 读取stderr日志
             try:
-                stderr_file.close()
+                # 只在 stderr_file 是真正的文件对象时才关闭
+                if isinstance(stderr_file, int):
+                    # 如果是整数（DEVNULL），跳过关闭操作
+                    pass
+                else:
+                    # 如果是文件对象，尝试关闭
+                    try:
+                        stderr_file.close()
+                    except AttributeError:
+                        # 如果没有close方法，也跳过
+                        pass
                 if os.path.exists(stderr_log_path):
                     with open(stderr_log_path, 'r') as f:
                         stderr_content = f.read()
@@ -176,7 +230,17 @@ def start_receiver(data={}, retry_count=0):
             log(f'Error: peerconnection_client_headless process exited (exit code: {exit_code})')
             # 尝试读取错误日志
             try:
-                stderr_file.close()
+                # 只在 stderr_file 是真正的文件对象时才关闭
+                if isinstance(stderr_file, int):
+                    # 如果是整数（DEVNULL），跳过关闭操作出
+                    pass
+                else:
+                    # 如果是文件对象，尝试关闭
+                    try:
+                        stderr_file.close()
+                    except AttributeError:
+                        # 如果没有close方法，也跳过
+                        pass
                 if os.path.exists(stderr_log_path):
                     with open(stderr_log_path, 'r') as f:
                         stderr_content = f.read()
@@ -225,7 +289,17 @@ def start_receiver(data={}, retry_count=0):
             
             # 检查进程的日志文件，看是否有错误信息
             try:
-                stderr_file.close()  # 确保文件已关闭
+                # 只在 stderr_file 是真正的文件对象时才关闭
+                if isinstance(stderr_file, int):
+                    # 如果是整数（DEVNULL），跳过关闭操作
+                    pass
+                else:
+                    # 如果是文件对象，尝试关闭
+                    try:
+                        stderr_file.close()
+                    except AttributeError:
+                        # 如果没有close方法，也跳过
+                        pass  # 确保文件已关闭
                 if os.path.exists(stderr_log_path):
                     with open(stderr_log_path, 'r') as f:
                         stderr_content = f.read()
@@ -241,12 +315,16 @@ def start_receiver(data={}, retry_count=0):
                         if log_content:
                             # 查找关键信息
                             lines = log_content.split('\n')
-                            relevant_lines = [l for l in lines if any(keyword in l.lower() for keyword in ['error', 'fail', 'listen', 'port', 'bind', 'ready', 'start'])]
+                            relevant_lines = [l for l in lines if any(keyword in l.lower() for keyword in ['error', 'fail', 'listen', 'port', 'bind', 'ready', 'start', 'listening', 'server'])]
                             if relevant_lines:
-                                log(f'Process log (relevant lines): {"; ".join(relevant_lines[-10:])}')
-                            # 显示最后20行日志，帮助诊断
-                            last_lines = lines[-20:] if len(lines) > 20 else lines
-                            log(f'Process log (last 20 lines): {" | ".join([l[:100] for l in last_lines if l.strip()])}')
+                                log(f'Process log (relevant lines): {"; ".join(relevant_lines[-15:])}')
+                            # 显示最后30行日志，帮助诊断
+                            last_lines = lines[-30:] if len(lines) > 30 else lines
+                            log(f'Process log (last 30 lines): {" | ".join([l[:150] for l in last_lines if l.strip()])}')
+                            # 特别检查是否有端口监听相关的信息
+                            port_lines = [l for l in lines if '9999' in l or 'port' in l.lower() or 'listen' in l.lower()]
+                            if port_lines:
+                                log(f'Port-related log lines: {"; ".join(port_lines[-10:])}')
                         else:
                             log('Process log is empty')
                 else:

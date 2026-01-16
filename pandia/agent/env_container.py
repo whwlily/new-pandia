@@ -22,6 +22,30 @@ from docker.models.containers import Container
 from pandia.log_analyzer_sender import kTimeWrapPeriod
 
 
+def get_docker_client():
+    """Get Docker client, trying multiple methods if needed."""
+    try:
+        # First try the default method
+        return docker.from_env()
+    except Exception as e:
+        # If that fails, try explicitly specifying the socket
+        if 'http+docker' in str(e) or 'URL scheme' in str(e):
+            # Clear any problematic environment variables
+            env_backup = os.environ.get('DOCKER_HOST')
+            if env_backup:
+                del os.environ['DOCKER_HOST']
+            try:
+                client = docker.from_env()
+                return client
+            except:
+                # Try explicit socket path
+                try:
+                    return docker.DockerClient(base_url='unix://var/run/docker.sock')
+                except:
+                    return docker.DockerClient(base_url='unix:///var/run/docker.sock')
+        raise
+
+
 class ActionHistory:
     def __init__(self) -> None:
         pass
@@ -41,7 +65,7 @@ def log(msg):
 def setup_containers():
     global NETWORK
     global STUN
-    client = docker.from_env()
+    client = get_docker_client()
     try:
         NETWORK = client.networks.get('sb3_net')
     except docker.errors.NotFound: # type: ignore
@@ -66,7 +90,11 @@ class WebRTContainerEnv(gymnasium.Env):
                  monitor_durations=None, # Observation settings
                  print_step=True, print_period=2,# Logging settings
                  step_duration=None, # RL settings
-                 termination_timeout=None # Exp settings
+                 termination_timeout=None, # Exp settings
+                 channel_mode='unix', # 'unix' or 'tcp'
+                 ctrl_host='127.0.0.1', ctrl_port=56000,
+                 obs_host='127.0.0.1', obs_port=56001,
+                 start_local_containers=True
                  ) -> None:
         super().__init__()
         # Default mappings to ENV_CONFIG
@@ -95,6 +123,13 @@ class WebRTContainerEnv(gymnasium.Env):
 
         self.duration = duration
         self.termination_timeout = termination_timeout
+        self.channel_mode = channel_mode
+        self.ctrl_host = ctrl_host
+        self.ctrl_port = ctrl_port
+        self.obs_host = obs_host
+        self.obs_port = obs_port
+        self.start_local_containers = start_local_containers
+
         # Source settings
         self.width = width
         self.fps = fps
@@ -123,6 +158,8 @@ class WebRTContainerEnv(gymnasium.Env):
         # ENV state
         self.receiver_container: Container
         self.sender_container: Container
+        self.receiver_container = None
+        self.sender_container = None
         self.termination_ts = 0
         self.action_keys = list(sorted(action_keys))
         self.action_space = Action(action_keys).action_space()
@@ -132,24 +169,31 @@ class WebRTContainerEnv(gymnasium.Env):
         # Tracking
         self.start_ts = 0
         self.action_history = ActionHistory()
-        self.docker_client = docker.from_env()
+        self.docker_client = get_docker_client()
         self.cid = str(uuid.uuid4())[:8]
-        self.control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        
-        # 确保socket目录存在（在启动容器之前）
-        socket_dir = os.path.dirname(self.obs_socket_path())
-        os.makedirs(socket_dir, exist_ok=True)
-        ctrl_socket_dir = os.path.dirname(self.ctrl_socket_path())
-        os.makedirs(ctrl_socket_dir, exist_ok=True)
-        
-        # 先创建observer socket（sender容器启动时需要连接）
-        self.obs_socket = self.create_observer()
-        
-        # 然后启动容器
-        self.start_containers()
-        
-        self.obs_thread = ObservationThread(self.obs_socket)
-        self.obs_thread.start()
+
+        if self.channel_mode == 'tcp':
+            # 直接使用 TCP 通道（适用于远端 sender，经桥接或隧道）。
+            self.control_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.control_socket.connect((self.ctrl_host, self.ctrl_port))
+            self.obs_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.obs_socket.connect((self.obs_host, self.obs_port))
+            self.obs_thread = ObservationThread(self.obs_socket, stream_mode=True)
+            self.obs_thread.start()
+        else:
+            self.control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            # 确保socket目录存在（在启动容器之前）
+            socket_dir = os.path.dirname(self.obs_socket_path())
+            os.makedirs(socket_dir, exist_ok=True)
+            ctrl_socket_dir = os.path.dirname(self.ctrl_socket_path())
+            os.makedirs(ctrl_socket_dir, exist_ok=True)
+            # 先创建observer socket（sender容器启动时需要连接）
+            self.obs_socket = self.create_observer()
+            # 然后启动容器（可配置跳过）
+            if self.start_local_containers:
+                self.start_containers()
+            self.obs_thread = ObservationThread(self.obs_socket)
+            self.obs_thread.start()
 
     def log(self, msg):
         print(f'[{self.cid}, {time.time() - TS:.02f}] {msg}', flush=True)
@@ -176,7 +220,7 @@ class WebRTContainerEnv(gymnasium.Env):
 
     def start_containers(self):
         cid = self.cid
-        cmd = f'docker run -d --network sb3_net --name sb3_receiver_{cid} --hostname sb3_receiver_{cid} '\
+        cmd = f'docker run -d --network host --name sb3_receiver_{cid} --hostname sb3_receiver_{cid} '\
               f'--runtime=nvidia --gpus all '\
               f'--cap-add=NET_ADMIN -e NVIDIA_DRIVER_CAPABILITIES=all '\
               f'-v /tmp/pandia:/tmp '\
@@ -238,7 +282,7 @@ class WebRTContainerEnv(gymnasium.Env):
         if not receiver_ready:
             print(f'⚠️  Warning: Receiver WebRTC process may not be ready, but continuing...', flush=True)
         
-        cmd = f'docker run -d --network sb3_net --name sb3_sender_{cid} --hostname sb3_sender_{cid} '\
+        cmd = f'docker run -d --network host --name sb3_sender_{cid} --hostname sb3_sender_{cid} '\
               f'--runtime=nvidia --gpus all '\
               f'--cap-add=NET_ADMIN --env NVIDIA_DRIVER_CAPABILITIES=all '\
               f'-v /tmp/pandia:/tmp '\
@@ -268,6 +312,14 @@ class WebRTContainerEnv(gymnasium.Env):
         
         print(f'✅ Sender容器已启动并运行中', flush=True)
         self.control_socket.connect(self.ctrl_socket_path())
+
+    def send_control(self, buf: bytes):
+        if self.channel_mode == 'tcp':
+            pkt = len(buf).to_bytes(4, 'big') + buf
+            self.control_socket.send(pkt)
+        else:
+            # Unix socket mode: send directly via DGRAM socket
+            self.control_socket.send(buf)
 
     def stop_containers(self):
         print('Stopping containers...', flush=True)
@@ -305,7 +357,7 @@ class WebRTContainerEnv(gymnasium.Env):
         buf = bytearray(1)
         buf[0] = 2  # 命令码2 = 启动WebRTC（带网络配置）
         buf += json.dumps(self.net_sample).encode()
-        self.control_socket.send(buf)
+        self.send_control(buf)
 
     def reset(self, seed=None, options=None):
         self.context = StreamingContext(monitor_durations=self.monitor_durations)
@@ -341,7 +393,7 @@ class WebRTContainerEnv(gymnasium.Env):
         act.write(buf)
         buf[1:] = buf[:-1]
         buf[0] = 1
-        self.control_socket.send(buf)
+        self.send_control(buf)
         if self.step_count == 0:
             self.start_webrtc()
 
@@ -371,7 +423,7 @@ class WebRTContainerEnv(gymnasium.Env):
         return self.observation.array(), r, terminated, truncated, {}
 
 
-setup_containers()
+# setup_containers()  # 延迟到实际需要时再调用，避免导入时连接Docker失败
 tune.register_env('WebRTContainerEnv', lambda config: WebRTContainerEnv(**config))
 gymnasium.register('WebRTContainerEnv', entry_point='pandia.agent.env_container:WebRTContainerEnv', nondeterministic=True)
 
@@ -400,7 +452,7 @@ def test():
     action = Action(ENV_CONFIG['action_keys'])
     action.bitrate = 1024
     action.pacing_rate = 2048
-    action.prediction_bandwidth = 2048 * K  # 设置预测带宽，例如 2048 Kbps
+    action.prediction_bandwidth = 2048* K  # 设置预测带宽，例如 2048 Kbps
     actions = [action.array()] * num_envs
     episodes = 10
     try:

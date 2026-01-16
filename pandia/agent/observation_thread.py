@@ -14,12 +14,13 @@ from pandia.log_analyzer_sender import PACKET_TYPES, kTimeWrapPeriod
 
 acked_set = set()
 class ObservationThread(threading.Thread):
-    def __init__(self, sock, logging_path=None) -> None:
+    def __init__(self, sock, logging_path=None, stream_mode: bool = False) -> None:
         super().__init__()
         self.ts_offset = 0
         self.sock: socket.socket = sock
         self.context: Optional[StreamingContext] = None
         self.stop_event = threading.Event()
+        self.stream_mode = stream_mode
         if logging_path:
             if os.path.exists(logging_path):
                 os.remove(logging_path)
@@ -46,7 +47,13 @@ class ObservationThread(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 self.sock.settimeout(1.0)  # 设置超时，避免无限阻塞
-                data, addr = self.sock.recvfrom(1024)
+                if self.stream_mode:
+                    data = self._recv_stream_packet()
+                    if data is None:
+                        continue
+                    addr = None
+                else:
+                    data, addr = self.sock.recvfrom(1024)
             except socket.timeout:
                 continue  # 超时后继续检查stop_event
             except OSError:
@@ -78,6 +85,31 @@ class ObservationThread(threading.Thread):
             except Exception as e:
                 data_hex = ''.join('{:02x}'.format(x) for x in msg)
                 print(f'Msg type: {msg_type}, Error: {e}, Data: {len(msg)} bytes')
+
+    def _recv_exact(self, n: int):
+        """Read exactly n bytes from a stream socket; return None on timeout/closed."""
+        buf = bytearray()
+        while len(buf) < n and not self.stop_event.is_set():
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except socket.timeout:
+                return None
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf += chunk
+        return bytes(buf)
+
+    def _recv_stream_packet(self):
+        """Read length-prefixed packet from stream (4-byte big-endian length)."""
+        header = self._recv_exact(4)
+        if not header:
+            return None
+        length = int.from_bytes(header, 'big')
+        if length <= 0 or length > 10 * 1024 * 1024:
+            return None
+        return self._recv_exact(length)
 
     def parse_data(self, data, msg_type):
         if self.context is None:
